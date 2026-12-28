@@ -200,6 +200,21 @@ class AgSchedulerArguments(NamedTuple):
     # host twin's default).
     num_chunks: Int32 = Int32(1)
 
+    # Pull mode (GemmSm100.enable_ag_pull; on when pull_peer_bases != 0): every rank has written its own
+    # rows into its slot of A; one extra warpgroup pulls the peers' rows K block by K block, flags[0] is the
+    # ready word (each rank adds 1 per call), the A load warp waits per K block.
+    pull_peer_bases: cutlass.Int64 = cutlass.Int64(0)  # (world,) int64: base address of every rank's A
+    pull_local_a: cutlass.Int64 = cutlass.Int64(0)  # this rank's A, where the pulled rows are stored
+    pull_ready_mc: cutlass.Int64 = cutlass.Int64(0)  # multicast address of flags[0]
+    pull_counters: cutlass.Int64 = cutlass.Int64(0)  # (num_k_blocks,) int64: pieces landed per K block
+    pull_rank: Int32 = Int32(0)
+    pull_world: Int32 = Int32(1)
+    pull_shard_rows: Int32 = Int32(1)  # rows per rank
+    pull_row_vecs: Int32 = Int32(1)  # 16-byte vectors per row of A
+    pull_num_k_blocks: Int32 = Int32(1)
+    pull_slices: Int32 = Int32(1)  # row slices (pieces) per peer per K block
+    pull_window: Int32 = Int32(2)  # K blocks in flight
+
 
 @mlir_namedtuple
 class AgParams(NamedTuple):
@@ -219,6 +234,17 @@ class AgParams(NamedTuple):
     clusters_per_shard_fdd: FastDivmod
     nclusters_m_per_shard: Int32
     nclusters_m_per_chunk: Int32
+    pull_peer_bases: cutlass.Int64
+    pull_local_a: cutlass.Int64
+    pull_ready_mc: cutlass.Int64
+    pull_counters: cutlass.Int64
+    pull_rank: Int32
+    pull_world: Int32
+    pull_shard_rows: Int32
+    pull_row_vecs: Int32
+    pull_num_k_blocks: Int32
+    pull_slices: Int32
+    pull_window: Int32
 
 
 # Grouping arguments together that should be passed to __call__
@@ -297,6 +323,17 @@ class TileScheduler:
                     ),
                     nclusters_m_per_shard=ag_nclusters_m_per_shard,
                     nclusters_m_per_chunk=ag_nclusters_m_per_shard // args.ag.num_chunks,
+                    pull_peer_bases=args.ag.pull_peer_bases,
+                    pull_local_a=args.ag.pull_local_a,
+                    pull_ready_mc=args.ag.pull_ready_mc,
+                    pull_counters=args.ag.pull_counters,
+                    pull_rank=args.ag.pull_rank,
+                    pull_world=args.ag.pull_world,
+                    pull_shard_rows=args.ag.pull_shard_rows,
+                    pull_row_vecs=args.ag.pull_row_vecs,
+                    pull_num_k_blocks=args.ag.pull_num_k_blocks,
+                    pull_slices=args.ag.pull_slices,
+                    pull_window=args.ag.pull_window,
                 )
                 problem_shape_ncluster_mn_swz = (
                     ag_nclusters_m_per_shard,

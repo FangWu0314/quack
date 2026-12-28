@@ -5,6 +5,7 @@ from functools import partial
 
 import torch
 
+import cutlass
 import cutlass.cute as cute
 from cutlass import Int32, Float32, Float4E2M1FN
 from cutlass.cute.runtime import make_ptr
@@ -256,7 +257,23 @@ def make_scheduler_args(
     tile_count_semaphore,
     batch_idx_permute=None,
     ag_args=None,  # quack.gemm.AllGatherArguments or None
+    ag_a=None,  # pull mode: the gathered A (local address, rows per rank, row length)
 ):
+    pull = {}
+    if ag_args is not None and ag_args.pull_peer_bases:
+        pull = dict(
+            pull_peer_bases=cutlass.Int64(ag_args.pull_peer_bases),
+            pull_local_a=cutlass.Int64(ag_a.data_ptr()),
+            pull_ready_mc=cutlass.Int64(ag_args.pull_ready_mc),
+            pull_counters=cutlass.Int64(ag_args.pull_counters),
+            pull_rank=Int32(ag_args.pull_rank),
+            pull_world=Int32(ag_args.pull_world),
+            pull_shard_rows=Int32(ag_a.shape[-2] // ag_args.pull_world),
+            pull_row_vecs=Int32(ag_a.shape[-1] * ag_a.element_size() // 16),
+            pull_num_k_blocks=Int32(ag_args.pull_num_k_blocks),
+            pull_slices=Int32(ag_args.pull_slices),
+            pull_window=Int32(ag_args.pull_window),
+        )
     return TileSchedulerOptions(
         max_active_clusters=Int32(max_active_clusters),
         raster_order=None,
@@ -271,6 +288,7 @@ def make_scheduler_args(
                 num_shards=Int32(ag_args.num_shards),
                 first_shard=Int32(ag_args.first_shard),
                 num_chunks=Int32(ag_args.num_chunks),
+                **pull,
             )
             if ag_args is not None
             else None
@@ -279,7 +297,7 @@ def make_scheduler_args(
     )
 
 
-def make_fake_scheduler_args(has_semaphore, has_batch_idx_permute, l_sym, has_ag=False):
+def make_fake_scheduler_args(has_semaphore, has_batch_idx_permute, l_sym, ag_mode=None):
     return TileSchedulerOptions(
         max_active_clusters=Int32(1),
         max_swizzle_size=Int32(8),
@@ -296,8 +314,25 @@ def make_fake_scheduler_args(has_semaphore, has_batch_idx_permute, l_sym, has_ag
                 num_shards=Int32(1),
                 first_shard=Int32(0),
                 num_chunks=Int32(1),
+                **(
+                    dict(
+                        pull_peer_bases=cutlass.Int64(0),
+                        pull_local_a=cutlass.Int64(0),
+                        pull_ready_mc=cutlass.Int64(0),
+                        pull_counters=cutlass.Int64(0),
+                        pull_rank=Int32(0),
+                        pull_world=Int32(1),
+                        pull_shard_rows=Int32(1),
+                        pull_row_vecs=Int32(1),
+                        pull_num_k_blocks=Int32(1),
+                        pull_slices=Int32(1),
+                        pull_window=Int32(1),
+                    )
+                    if ag_mode == "pull"
+                    else {}
+                ),
             )
-            if has_ag
+            if ag_mode
             else None
         ),
         batch_idx_permute=(
@@ -456,6 +491,8 @@ def validate_ag_geometry(A, ag_args, tile_M, cluster_M):
     Enforced at the launch choke point every frontend goes through
     (plan_scheduler_args — the plan knows the exact tile config); gemm() also
     calls it pre-compile to fail fast on the cold path."""
+    if ag_args.pull_peer_bases:
+        return  # pull mode gates per K block, not per shard (see validate_ag_pull)
     m_rows = A.shape[-2]
     assert m_rows % ag_args.num_shards == 0, (
         f"AG+GEMM: M ({m_rows}) must divide into num_shards ({ag_args.num_shards})"
@@ -491,6 +528,7 @@ def plan_scheduler_args(plan, tile_count_semaphore, batch_idx_permute=None, ag_a
         tile_count_semaphore if plan.scheduler_uses_semaphore else None,
         batch_idx_permute,
         ag_args=ag_args,
+        ag_a=A,
     )
 
 
@@ -699,6 +737,7 @@ def compile_gemm_kernel(
     cd_packed=None,
     a_mma_dtype=None,
     b_mma_dtype=None,
+    ag_pull=False,
 ):
     """Build GemmCls instance, apply SM90 partial, and cute.compile with TVM-FFI."""
     split_k_kwargs = {}
@@ -760,6 +799,8 @@ def compile_gemm_kernel(
     gemm_obj.a_transposed = a_transposed
     gemm_obj.cd_transposed = cd_transposed
     gemm_obj.cd_packed = cd_packed
+    if ag_pull:
+        gemm_obj.enable_ag_pull()
     if post_init:
         post_init(gemm_obj)
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)

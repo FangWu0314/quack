@@ -343,6 +343,19 @@ class GemmSm100(GemmTmaBase):
         )
         # Multiple of 4 warps to increase/decrease number of registers
         assert self.threads_per_cta % 128 == 0
+        self.ag_pull = False
+
+    def enable_ag_pull(self):
+        """In-kernel all-gather of A (AllGatherArguments.pull_*): one extra warpgroup pulls the peers' rows
+        K block by K block while the GEMM runs, and the A load warp waits per K block (ag_pull_send, ag_pull_watch).
+        """
+        assert not self.gather_A and self.is_persistent
+        self.ag_pull = True
+        self.sender_warp_id = self.threads_per_cta // cute.arch.WARP_SIZE
+        self.num_sender_warps = 4
+        self.threads_per_cta += self.num_sender_warps * cute.arch.WARP_SIZE
+        self.num_regs_sender = 120
+        assert self.num_regs_epi + self.num_regs_other + self.num_regs_sender <= 512
 
     def epi_smem_warp_shape_mnk(self):
         # Mirrors cutlass.utils.blackwell_helpers.compute_epilogue_tile_shape:
@@ -1012,12 +1025,15 @@ class GemmSm100(GemmTmaBase):
         # +6 Int32 after the ring: the retirement drain's private response
         # slot (16 B) + mbarrier (8 B); see TileScheduler.cancel_pending_tail.
         sched_smem_size = 4 * self.sched_stage + 6 if self.is_persistent else 0
+        ag_ready_words = 4 if self.ag_pull else 0
 
         @partitioned_struct
         class SharedStorage:
             sched_data: Reserved[
                 cute.struct.Align[cute.struct.MemRange[Int32, sched_smem_size], 16]
             ]
+            # AG pull mode: K blocks of A that have landed from every rank (watcher -> A load warp)
+            ag_ready: Reserved[cute.struct.Align[cute.struct.MemRange[Int32, ag_ready_words], 16]]
             sAIdx: cute.struct.Align[cute.struct.MemRange[Int32, a_idx_smem_size], 16]
             # (EPI_TILE_M, EPI_TILE_N, STAGE)
             sD: cute.struct.Align[
@@ -1141,6 +1157,7 @@ class GemmSm100(GemmTmaBase):
         has_D = const_expr(mD_mnl is not None)
         has_C = const_expr(mC_mnl is not None)
         has_epi_load = const_expr(self.epi_c_stage > 0)
+        assert not (self.ag_pull and has_epi_load), "AG pull mode runs its watcher in the epilogue-load warp"
 
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
@@ -1202,8 +1219,31 @@ class GemmSm100(GemmTmaBase):
             is_two_cta=use_2cta_instrs,
         )
 
+        ag_ready_ptr = None
+        if const_expr(self.ag_pull):
+            ag_ready_ptr = storage.ag_ready.get_tensor(cute.make_layout(4)).iterator
+            if cute.arch.thread_idx()[0] == 0:
+                cute.arch.store(ag_ready_ptr, Int32(0), ss="cta")
+                cute.arch.fence_acq_rel_cta()
+            # Ready signal at kernel entry: this rank's rows of A were written by an earlier kernel.
+            ag_bx, ag_by, ag_bz = cute.arch.block_idx()
+            if ag_bx + ag_by + ag_bz == 0 and cute.arch.thread_idx()[0] == 0:
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
+                cute.arch.inline_ptx(
+                    "multimem.red.release.gpu.global.add.u32 [{$r0}], {$r1};",
+                    read_only_args=[tile_sched_params.ag.pull_ready_mc, Int32(1)],
+                )
+
         # Cluster arrive after barrier init
         pipeline_init_arrive(cluster_shape_mn=cluster_layout_vmnk, is_relaxed=True)
+        if const_expr(self.ag_pull):
+            # The sender warpgroup needs none of the setup below (smem tensors, TMEM, pipelines).
+            if warp_idx >= self.sender_warp_id:
+                cute.arch.setmaxregister_decrease(self.num_regs_sender)
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
+                self.ag_pull_send(tile_sched_params.ag)
 
         # Setup smem tensor A/B/D
         # (MMA, MMA_M, MMA_K, STAGE)
@@ -1278,7 +1318,15 @@ class GemmSm100(GemmTmaBase):
             )
 
         # Cluster wait before tensor memory alloc
-        pipeline_init_wait(cluster_shape_mn=cluster_layout_vmnk)
+        if const_expr(self.ag_pull and cute.size(cluster_layout_vmnk) == 1):
+            # The sender warps are already pulling: sync the others only (pipeline_init_wait is bar.sync 0).
+            if warp_idx < self.sender_warp_id:
+                cute.arch.barrier(
+                    barrier_id=int(NamedBarrierGemm.AgInit),
+                    number_of_threads=self.threads_per_cta - self.num_sender_warps * cute.arch.WARP_SIZE,
+                )
+        else:
+            pipeline_init_wait(cluster_shape_mn=cluster_layout_vmnk)
 
         # Specialized AB load warps
         if (
@@ -1288,7 +1336,7 @@ class GemmSm100(GemmTmaBase):
             # PDL: wait for prior kernel before any TMA loads (matches cutlass C++ main_load)
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
-            if const_expr(self.gather_A):
+            if const_expr(self.gather_A or self.ag_pull):
                 cute.arch.setmaxregister_decrease(self.num_regs_other)
             # Persistent tile scheduling loop
             tile_scheduler = TileSchedulerCls()
@@ -1322,7 +1370,7 @@ class GemmSm100(GemmTmaBase):
                 # getattr: the varlen/triangular scheduler Params classes have
                 # no ag_* fields at all (pre-existing trace error since the AG
                 # gate landed; surfaced on any cold-cache varlen compile).
-                if const_expr(getattr(tile_sched_params, "ag", None) is not None):
+                if const_expr(getattr(tile_sched_params, "ag", None) is not None and not self.ag_pull):
                     iket.range_push("ag_wait")
                     ag_last_gate = ag_wait_m_tile(
                         tile_sched_params,
@@ -1463,6 +1511,9 @@ class GemmSm100(GemmTmaBase):
                 k_tile_start, k_tile_cnt = tile_scheduler.get_split_k_tile_range(
                     k_tile_total, split_idx
                 )
+                k_gate = None
+                if const_expr(self.ag_pull):
+                    k_gate = (ag_ready_ptr, k_tile_total // tile_sched_params.ag.pull_num_k_blocks)
                 iket.range_push("tma_load")
                 if const_expr(not self.gather_A):
                     ab_producer_state = self.load_tma(
@@ -1471,6 +1522,7 @@ class GemmSm100(GemmTmaBase):
                         [copy_A, copy_B, copy_SFA, copy_SFB],
                         k_tile_cnt,
                         k_tile_start=k_tile_start,
+                        k_gate=k_gate,
                     )
                 elif const_expr(self.use_tma_gather):
                     ab_producer_state, a_prefetch_consumer_state = self.load_AB_tma_gather(
@@ -1515,7 +1567,7 @@ class GemmSm100(GemmTmaBase):
                 # PDL: wait for prior kernel before reading CLC state (matches cutlass C++ sched)
                 if const_expr(self.use_pdl):
                     cute.arch.griddepcontrol_wait()
-                if const_expr(self.gather_A):
+                if const_expr(self.gather_A or self.ag_pull):
                     cute.arch.setmaxregister_decrease(self.num_regs_other)
                 is_scheduler_warp = True
                 if const_expr(cute.size(cluster_layout_vmnk) > 1):
@@ -1618,8 +1670,13 @@ class GemmSm100(GemmTmaBase):
 
         # Specialized TMA epi load warp
         if warp_idx == self.epi_load_warp_id:
-            if const_expr(self.gather_A):
+            if const_expr(self.gather_A or self.ag_pull):
                 cute.arch.setmaxregister_decrease(self.num_regs_other)
+            if const_expr(self.ag_pull):
+                if const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
+                if cute.arch.lane_idx() == 0:
+                    self.ag_pull_watch(tile_sched_params.ag, ag_ready_ptr)
             # PDL: wait for prior kernel before any C TMA loads (matches cutlass C++ epi_load)
             if const_expr(self.use_pdl and has_epi_load):
                 cute.arch.griddepcontrol_wait()
@@ -1698,7 +1755,7 @@ class GemmSm100(GemmTmaBase):
 
         # Specialized MMA warp
         if warp_idx == self.mma_warp_id:
-            if const_expr(self.gather_A):
+            if const_expr(self.gather_A or self.ag_pull):
                 cute.arch.setmaxregister_decrease(self.num_regs_other)
             # Retrieving tensor memory ptr and make accumulator tensor
             tmem.wait_for_alloc()
@@ -1856,7 +1913,7 @@ class GemmSm100(GemmTmaBase):
         # Specialized epilogue warps
         #
         if warp_idx < self.mma_warp_id:
-            if const_expr(self.gather_A):
+            if const_expr(self.gather_A or self.ag_pull):
                 cute.arch.setmaxregister_increase(self.num_regs_epi)
             # Alloc tensor memory buffer
             tmem.allocate(self.num_tmem_alloc_cols)
@@ -2028,6 +2085,110 @@ class GemmSm100(GemmTmaBase):
             tmem.relinquish_alloc_permit()
             tmem_alloc_barrier.arrive_and_wait()
             tmem.free(acc_tmem_ptr)
+
+    @cute.jit
+    def ag_pull_send(self, ag):
+        """AG pull mode, sender warpgroup: wait until every rank has written its rows (flags[0] reaches
+        world * epoch), then pull the peers' rows into this rank's A. Piece p = (K block, peer, row slice);
+        CTA f takes pieces f, f + G, f + 2G, ... with G = pieces per K block * pull_window, so pull_window K
+        blocks are in flight; each finished piece adds 1 to its K block's counter (red.async.release)."""
+        num_threads = self.num_sender_warps * cute.arch.WARP_SIZE
+        tidx = cute.arch.thread_idx()[0] - self.sender_warp_id * cute.arch.WARP_SIZE
+        bidx, bidy, bidz = cute.arch.block_idx()
+        gdx, gdy, gdz = cute.arch.grid_dim()
+        flat = Int32(bidx + gdx * (bidy + gdy * bidz))
+        epoch = cute.arch.load(ag.epoch.iterator.llvm_ptr, Int32, sem="relaxed", scope="gpu")
+        nblk = ag.pull_num_k_blocks
+        slices = ag.pull_slices
+        row_vecs = ag.pull_row_vecs
+        rows_per = ag.pull_shard_rows // slices
+        blk_vecs = row_vecs // nblk
+        n = rows_per * blk_vecs  # 16-byte vectors per piece, <= 8 per thread (host-checked)
+        ppb = (ag.pull_world - 1) * slices
+        p_end = nblk * ppb
+        p_stride = ppb * ag.pull_window
+        p = flat
+        if flat >= p_stride:
+            p = p_end
+        bar = pipeline.NamedBarrier(barrier_id=int(NamedBarrierGemm.AgSender), num_threads=num_threads)
+        # the first piece's peer base is loaded before the ready wait (off the critical path)
+        peer_base = self._pull_peer_base(ag, p, ppb, slices)
+        if tidx == 0:
+            v = cute.arch.load(ag.flags.iterator.llvm_ptr, Int32, sem="acquire", scope="sys")
+            while (v - ag.pull_world * epoch) < 0:
+                v = cute.arch.load(ag.flags.iterator.llvm_ptr, Int32, sem="acquire", scope="sys")
+        bar.arrive_and_wait()
+        while p < p_end:
+            c = p // ppb
+            q = p - c * ppb
+            ri = q // slices
+            j = q - ri * slices
+            src_rank = ri
+            if ri >= ag.pull_rank:
+                src_rank = ri + 1
+            off_base = cutlass.Int64((src_rank * ag.pull_shard_rows + j * rows_per) * row_vecs + c * blk_vecs) * 16
+            vals = []
+            offs = []
+            for u in cutlass.range_constexpr(8):
+                i = u * num_threads + tidx
+                ic = cutlass.min(i, n - 1)
+                r = ic // blk_vecs
+                off = off_base + cutlass.Int64(r * row_vecs + (ic - r * blk_vecs)) * 16
+                # the peer rows are read-only during the kernel and the ready wait ordered them
+                vals.append(
+                    cute.arch.inline_ptx(
+                        "{ .reg .b32 t0, t1, t2, t3; ld.relaxed.sys.global.v4.b32 {t0, t1, t2, t3}, [{$r0}]; "
+                        "mov.b32 {$w0}, t0; mov.b32 {$w1}, t1; mov.b32 {$w2}, t2; mov.b32 {$w3}, t3; }",
+                        write_only_types=[Int32, Int32, Int32, Int32],
+                        read_only_args=[peer_base + off],
+                    )
+                )
+                offs.append(off)
+            for u in cutlass.range_constexpr(8):
+                if u * num_threads + tidx < n:
+                    w = vals[u]
+                    cute.arch.inline_ptx(
+                        "{ .reg .b32 t0, t1, t2, t3; mov.b32 t0, {$r1}; mov.b32 t1, {$r2}; mov.b32 t2, {$r3}; "
+                        "mov.b32 t3, {$r4}; st.global.v4.b32 [{$r0}], {t0, t1, t2, t3}; }",
+                        read_only_args=[ag.pull_local_a + offs[u], w[0], w[1], w[2], w[3]],
+                    )
+            bar.arrive_and_wait()
+            if tidx == 0:
+                cute.arch.inline_ptx(
+                    "red.async.release.gpu.global.add.u64 [{$r0}], {$r1};",
+                    read_only_args=[ag.pull_counters + cutlass.Int64(c) * 8, cutlass.Int64(1)],
+                )
+            p = p + p_stride
+            peer_base = self._pull_peer_base(ag, p, ppb, slices)
+
+    @cute.jit
+    def _pull_peer_base(self, ag, p, ppb, slices):
+        """Base address of the peer A that piece p reads (p is clamped to the last piece)."""
+        pc = cutlass.min(p, ag.pull_num_k_blocks * ppb - 1)
+        ri = (pc - (pc // ppb) * ppb) // slices
+        src_rank = ri
+        if ri >= ag.pull_rank:
+            src_rank = ri + 1
+        base_ptr = cute.make_ptr(
+            cutlass.Int64, ag.pull_peer_bases + cutlass.Int64(src_rank) * 8, cute.AddressSpace.gmem, assumed_align=8
+        )
+        return cute.arch.load(base_ptr, cutlass.Int64)
+
+    @cute.jit
+    def ag_pull_watch(self, ag, ready_ptr):
+        """AG pull mode, one lane of the epilogue-load warp: publish in shared memory how many K blocks of A
+        have fully landed (every peer's pieces counted)."""
+        epoch = cute.arch.load(ag.epoch.iterator.llvm_ptr, Int32, sem="relaxed", scope="gpu")
+        target = epoch * (ag.pull_world - 1) * ag.pull_slices
+        for b in cutlass.range(ag.pull_num_k_blocks, unroll=1):
+            # poll relaxed (an acquire load invalidates the SM's L1 every time), acquire once at the end;
+            # reads the low 32 bits of the int64 counter, compared modulo 2**32
+            cnt = cute.make_ptr(Int32, ag.pull_counters + cutlass.Int64(b) * 8, cute.AddressSpace.gmem, assumed_align=8)
+            v = cute.arch.load(cnt, Int32, sem="relaxed", scope="gpu")
+            while (v - target) < 0:
+                v = cute.arch.load(cnt, Int32, sem="relaxed", scope="gpu")
+            v = cute.arch.load(cnt, Int32, sem="acquire", scope="gpu")
+            cute.arch.store(ready_ptr, b + 1, sem="release", scope="cta", ss="cta")
 
     @cute.jit
     def _make_gather_A_copy(

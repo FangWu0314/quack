@@ -44,6 +44,8 @@ class NamedBarrierGemm(enum.IntEnum):
     # CLC-multicast throttle: CTA0 load warp arrives once per tile started,
     # CTA0 scheduler warp syncs once per CLC query (2 warps, 64 threads).
     ClcThrottle = enum.auto()
+    AgSender = enum.auto()  # AG pull mode: the sender warpgroup (128 threads)
+    AgInit = enum.auto()  # AG pull mode: setup sync of every warp except the sender warpgroup
 
 
 def reinterpret_packed_fp6(mT, dtype):
@@ -998,13 +1000,31 @@ class GemmTmaBase(GemmBase):
         copy_fns: Sequence[Optional[Callable]],
         k_tile_cnt: Int32,
         k_tile_start: Int32 | int = 0,
+        k_gate=None,
     ) -> cutlass.pipeline.PipelineState:
         # Peek (try_wait) AB buffer empty for k_block = prefetch_k_tile_cnt.
         peek_empty_status = Boolean(True)
         if 0 < k_tile_cnt:
             peek_empty_status = pipeline.producer_try_acquire(producer_state)
+        # k_gate = (ready_smem_ptr, k_tiles_per_block): before the first k tile of K block b, wait until the
+        # landed-block count in shared memory exceeds b; a running boundary avoids a division per k tile.
+        if const_expr(k_gate is not None):
+            gate_ready, gate_kpb = k_gate
+            gate_kpb = Int32(gate_kpb)
+            gate_blk = Int32(k_tile_start) // gate_kpb
+            gate_next = gate_blk * gate_kpb
+            if gate_next < k_tile_start:
+                gate_next = gate_next + gate_kpb
+                gate_blk = gate_blk + 1
         # TMA load
         for k_tile in cutlass.range(k_tile_cnt, unroll=1):
+            if const_expr(k_gate is not None):
+                if k_tile_start + k_tile == gate_next:
+                    landed = cute.arch.load(gate_ready, Int32, sem="acquire", scope="cta", ss="cta")
+                    while landed <= gate_blk:
+                        landed = cute.arch.load(gate_ready, Int32, sem="acquire", scope="cta", ss="cta")
+                    gate_next = gate_next + gate_kpb
+                    gate_blk = gate_blk + 1
             # Wait for A/B buffers to be empty before loading into them.
             # Also sets the transaction barrier for the A/B buffers.
             pipeline.producer_acquire(producer_state, peek_empty_status)
