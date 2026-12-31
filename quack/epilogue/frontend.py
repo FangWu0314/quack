@@ -695,6 +695,8 @@ class EpiMod:
                 # With swapped slots kernel-A is the caller's B: the AG gate
                 # would gate the wrong operand (and the wrong M geometry).
                 raise ValueError("swap_ab does not support ag_args (AG shards kernel-A along M)")
+        if ag_args is not None and ag_args.pull_peer_bases:
+            raise ValueError("AG pull mode (pull_peer_bases) runs through quack.gemm.gemm only")
         # Warm fast path: probe the plan cache on raw-input metadata before any
         # validation or kind inference — a hit is exactly a replay of a
         # previously validated call (the key subsumes everything validation

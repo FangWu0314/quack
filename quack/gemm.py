@@ -88,7 +88,7 @@ def _compile_gemm(
     sfd_col_dtype=None,
     a_mma_dtype=None,  # blockscaled: MMA element types when they differ from the
     b_mma_dtype=None,  # storage dtypes (packed fp6 crosses the boundary as bytes)
-    has_ag=False,
+    ag_mode=None,  # None, "shard" (copy-engine transport, per-shard gate) or "pull" (in-kernel pull)
 ):
     sm_to_cls = {
         8: GemmDefaultSm80,
@@ -177,7 +177,7 @@ def _compile_gemm(
         (is_dynamic_persistent and device_capacity[0] <= 9),
         has_batch_idx_permute,
         l,
-        has_ag=has_ag,
+        ag_mode=ag_mode,
     )
     aidx_len = m if varlen_m else (k if varlen_k else None)
     varlen_args = make_fake_varlen_args(varlen_m, varlen_k, gather_A, aidx_len)
@@ -219,6 +219,7 @@ def _compile_gemm(
         b_transposed=b_kn,
         a_mma_dtype=a_mma_dtype,
         b_mma_dtype=b_mma_dtype,
+        ag_pull=ag_mode == "pull",
     )
 
 
@@ -373,6 +374,41 @@ class AllGatherArguments(NamedTuple):
     # is resident immediately, remote shards arrive in ring order.
     first_shard: int
     num_chunks: int = 1  # sub-shard arrival granularity (flags per shard)
+    # Pull mode (SM100; on when pull_peer_bases != 0)
+    pull_peer_bases: int = 0  # address of a int64 array: store symmetric memory address
+    pull_ready_mc: int = 0   # multicast address of flags[0]
+    pull_counters: int = 0  # device address of a (num_k_blocks,) int64 array, zeroed once, monotonic
+    pull_rank: int = 0
+    pull_world: int = 1
+    pull_num_k_blocks: int = 14  # K blocks the gather is split into (k tiles must divide evenly)
+    pull_slices: int = 1  # row slices per peer per K block; one slice is one <= 16 KB piece
+    pull_window: int = 2  # K blocks in flight
+
+
+def _ag_mode(ag_args) -> Optional[str]:
+    if ag_args is None:
+        return None
+    return "pull" if ag_args.pull_peer_bases else "shard"
+
+
+def validate_ag_pull(A, D, ag_args, tile_M, tile_N, cluster_M, cluster_N):
+    """Pull-mode geometry: pieces fit the sender's preload, K blocks hold whole k tiles, and every pulling
+    CTA exists in the persistent grid (a missing puller would leave its pieces unsent and hang the gate)."""
+    m_rows, k = A.shape[-2], A.shape[-1]
+    world, nblk, slices = ag_args.pull_world, ag_args.pull_num_k_blocks, ag_args.pull_slices
+    assert A.stride(-1) == 1 and A.dtype.itemsize == 2, "AG pull: A must be k-major 16-bit"
+    assert m_rows % world == 0 and (m_rows // world) % slices == 0, "AG pull: rows per rank / slices"
+    assert k % (64 * nblk) == 0, "AG pull: K must split into pull_num_k_blocks blocks of whole k tiles"
+    piece_vecs = (m_rows // world // slices) * (k * 2 // 16 // nblk)
+    assert piece_vecs <= 8 * 128, f"AG pull: a piece is {piece_vecs * 16} B, more than the 16 KB preload"
+    two_cta = cluster_M % 2 == 0 and tile_M in (128, 256)
+    cta_rows = tile_M // 2 if two_cta else tile_M
+    ctas_m = -(-(-(-m_rows // cta_rows)) // cluster_M) * cluster_M
+    ctas_n = -(-(-(-D.shape[-1] // tile_N)) // cluster_N) * cluster_N
+    cluster_size = cluster_M * cluster_N
+    grid_ctas = min(ctas_m * ctas_n, get_max_active_clusters(cluster_size) * cluster_size)
+    pullers = (world - 1) * slices * ag_args.pull_window
+    assert pullers <= grid_ctas, f"AG pull: {pullers} pulling CTAs but only {grid_ctas} CTAs in the grid"
 
 
 def gemm(
@@ -456,6 +492,8 @@ def gemm(
         # for every frontend via plan_scheduler_args; checked here too so a
         # bad-geometry cold call fails before the (expensive) compile.
         validate_ag_geometry(A, ag_args, tile_M, cluster_M)
+        if ag_args.pull_peer_bases:
+            validate_ag_pull(A, D, ag_args, tile_M, tile_N, cluster_M, cluster_N)
     key = (
         tensor_key(A),
         tensor_key(B),
@@ -494,7 +532,7 @@ def gemm(
         b_kn,
         bs_format_a,
         bs_format_b,
-        ag_args is not None,
+        _ag_mode(ag_args),
         tensor_key(SFD),
         tensor_key(SFDCol),
         scalar_mode(sfd_norm_const) if sfd_norm_const is not None else 0,
@@ -538,7 +576,7 @@ def gemm(
             b_kn=b_kn,
             bs_format_a=bs_format_a,
             bs_format_b=bs_format_b,
-            has_ag=ag_args is not None,
+            ag_mode=_ag_mode(ag_args),
             SFD=SFD,
             sfd_norm_const=sfd_norm_const,
             SFDCol=SFDCol,
@@ -706,7 +744,7 @@ def _build_gemm_plan(
     b_kn=False,
     bs_format_a=None,
     bs_format_b=None,
-    has_ag=False,
+    ag_mode=None,
     SFD=None,
     sfd_norm_const=None,
     SFDCol=None,
@@ -720,7 +758,7 @@ def _build_gemm_plan(
     if gather_A:
         assert varlen, "gather_A requires varlen"
         assert cluster_N == 1, "gather_A requires cluster_N=1"
-    if has_ag:
+    if ag_mode:
         assert not varlen and not gather_A, "AllGather+GEMM requires a dense GEMM"
         assert persistent, "AllGather+GEMM requires the persistent scheduler"
         assert split_k == 1, "AllGather+GEMM does not support split_k yet"
@@ -753,7 +791,7 @@ def _build_gemm_plan(
     assert device_capacity[0] in [8, 9, 10, 11, 12], (
         "Only SM8x, SM90, SM100, SM110, and SM120 are supported"
     )
-    if has_ag:
+    if ag_mode:
         # SM8x is the one arch without the load-warp gate (no specialized
         # load warp in the cp.async kernel); every TMA arch supports AG.
         assert device_capacity[0] >= 9, "AllGather+GEMM requires SM90+"
@@ -954,7 +992,7 @@ def _build_gemm_plan(
         sfd_col_dtype,
         a_mma_dtype,
         b_mma_dtype,
-        has_ag,
+        ag_mode,
     )
 
     cluster_size = cluster_M * cluster_N * cluster_K
@@ -988,7 +1026,7 @@ def _build_gemm_plan(
             sr_seed=None,
         )
     scheduler_static = None
-    if not scheduler_uses_semaphore and batch_idx_permute is None and not has_ag:
+    if not scheduler_uses_semaphore and batch_idx_permute is None and not ag_mode:
         scheduler_static = make_scheduler_args(max_active_clusters, max_swizzle_size, None, None)
 
     return _GemmPlan(

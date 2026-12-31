@@ -211,7 +211,10 @@ def _compile_gemm_epi(
     epi_args = GemmCls.EpilogueArguments(**fields)
 
     scheduler_args = make_fake_scheduler_args(
-        (is_dynamic_persistent and device_capacity[0] == 9), False, l, has_ag=has_ag
+        (is_dynamic_persistent and device_capacity[0] == 9),
+        False,
+        l,
+        ag_mode="shard" if has_ag else None,
     )
     varlen_args = make_fake_varlen_args(
         varlen_m,
