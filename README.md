@@ -28,6 +28,53 @@ pip install 'quack-kernels[jax]'
 - CUDA toolkit 12.9+
 - Python 3.12
 
+## quack_nova (this fork)
+
+This fork adds the in-kernel pull all-gather GEMM that SGLang's K3 KDA entry uses
+(`python/sglang/srt/layers/k3_kda_ag_inproj.py`). SGLang also pins upstream `quack-kernels`
+(import name `quack`) for its FlashAttention-4 CuTe kernels, so the fork ships as a separate
+package: distribution `quack-kernels-nova`, import name `quack_nova`, version
+`<upstream>+nova.<commit>`. The source stays upstream-shaped; the rename happens at build time.
+
+``` bash
+# Pure Python, no network; outside a git checkout set QUACK_NOVA_COMMIT=<short sha>.
+bash scripts/build_quack_nova.sh /tmp/qn
+pip install --no-deps /tmp/qn/dist/quack_kernels_nova-*.whl
+# or put the overlay first on PYTHONPATH: /tmp/qn/quack_nova-<version>
+```
+
+The script copies `quack/` to `quack_nova/`; rewrites the absolute `quack` imports,
+`torch.ops.quack`, the `quack::` op namespace and module-path strings (so the JIT cache
+fingerprint hashes quack_nova's own sources); builds the wheel and a `pip install --target`
+overlay that keeps the dist-info; writes `tests/test_ag_pull_gemm.py` rewritten to
+`OUT_DIR/tests/`; and runs `scripts/check_quack_nova_isolation.py`.
+
+Tested with (declared exactly in the wheel): nvidia-cutlass-dsl 4.6.2, apache-tvm-ffi 0.1.11;
+torch 2.13.0+cu130 (not pinned), next to quack-kernels 0.6.4, on 8 x B300 (SM103).
+
+The rename cannot separate what a process holds once: nvidia-cutlass-dsl, apache-tvm-ffi,
+torch, and the CuTe DSL patches of `quack/dsl` (process-wide; the package imported first
+installs them). Hence the exact pins; the sha256 of the patch sources (`quack/dsl/` files
+`__init__.py`, `cute_tensor_indexing.py`, `cute_tensor.py`, `mixed_constexpr_if.py`,
+`cute_dsl_ptxas.py`) stored in `quack_nova/_build_info.py`, which an installed
+quack-kernels must match (checked by the isolation check and at SGLang startup, so a
+quack-kernels bump that leaves these files alone keeps quack_nova usable); and SGLang's
+startup checks (versions, import, pull fields, a bitwise self-check per kernel
+configuration and kind; a failure raises on every rank).
+
+Revalidation, for a serving image with another cutlass-dsl, tvm-ffi, torch or quack-kernels:
+
+1. Build and install quack_nova in that image.
+2. `python scripts/check_quack_nova_isolation.py`.
+3. `torchrun --nproc_per_node=8 OUT_DIR/tests/test_ag_pull_gemm.py`.
+4. SGLang: `test/registered/unit/layers/test_k3_kda_ag_inproj.py` (CPU) and
+   `python test/registered/kernels/ops/kimi_k3/test_kda_ag_inproj_entry.py` (8 x SM100 /
+   SM103, bitwise against AttnRes + NCCL all-gather).
+5. Pass: widen the versions in `scripts/build_quack_nova.sh`, SGLang's `_VALIDATED_VERSIONS`
+   and its `python/pyproject.toml` pins together, and rebuild (new wheel version). Fail:
+   rebase this branch onto the upstream QuACK release that matches the new cutlass-dsl, and
+   repeat.
+
 ## Kernels 🐥
 
 - 🦆 RMSNorm forward + backward
