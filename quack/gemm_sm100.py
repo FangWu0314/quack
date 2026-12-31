@@ -2097,14 +2097,17 @@ class GemmSm100(GemmTmaBase):
         bidx, bidy, bidz = cute.arch.block_idx()
         gdx, gdy, gdz = cute.arch.grid_dim()
         flat = Int32(bidx + gdx * (bidy + gdy * bidz))
-        epoch = cute.arch.load(ag.epoch.iterator.llvm_ptr, Int32, sem="relaxed", scope="gpu")
+        epoch = self._pull_call_number(ag)
         nblk = ag.pull_num_k_blocks
         slices = ag.pull_slices
         row_vecs = ag.pull_row_vecs
         rows_per = ag.pull_shard_rows // slices
         blk_vecs = row_vecs // nblk
         n = rows_per * blk_vecs  # 16-byte vectors per piece, <= 8 per thread (host-checked)
+        positions = ag.pull_row_positions != 0
         ppb = (ag.pull_world - 1) * slices
+        if positions:
+            ppb = slices
         p_end = nblk * ppb
         p_stride = ppb * ag.pull_window
         p = flat
@@ -2112,13 +2115,45 @@ class GemmSm100(GemmTmaBase):
             p = p_end
         bar = pipeline.NamedBarrier(barrier_id=int(NamedBarrierGemm.AgSender), num_threads=num_threads)
         # the first piece's peer base is loaded before the ready wait (off the critical path)
-        peer_base = self._pull_peer_base(ag, p, ppb, slices)
+        peer_base = cutlass.Int64(0)
+        if ag.pull_row_positions == 0:
+            peer_base = self._pull_peer_base(ag, p, ppb, slices)
+        # position pieces: num_threads // rows_per threads share a row; a CTA's pieces are the same rows in
+        # every K block, so each thread resolves its row's source address once, before the ready wait
+        tpr = num_threads // rows_per
+        t_row = tidx // tpr
+        t_vec = tidx - t_row * tpr
+        src = cutlass.Int64(0)
+        dst = cutlass.Int64(0)
+        row_bytes = cutlass.Int64(row_vecs) * 16
+        if positions:
+            row = (flat - (flat // ppb) * ppb) * rows_per + t_row
+            src = self._pull_position_src(ag, ag.pull_row_positions, ag.pull_peer_bases, row)
+            dst = ag.pull_local_a + cutlass.Int64(row) * row_bytes
         if tidx == 0:
             v = cute.arch.load(ag.flags.iterator.llvm_ptr, Int32, sem="acquire", scope="sys")
             while (v - ag.pull_world * epoch) < 0:
                 v = cute.arch.load(ag.flags.iterator.llvm_ptr, Int32, sem="acquire", scope="sys")
+            if (ag.pull_stagger > 0) & (p < p_end):
+                # first round: the K blocks' requests reach the peers in K block order (block 0 lands first)
+                t_go = cute.arch.globaltimer()
+                t_wait = cutlass.Int64(ag.pull_stagger) * cutlass.Int64(p // ppb)
+                t_now = cute.arch.globaltimer()
+                while (t_now - t_go) < t_wait:
+                    t_now = cute.arch.globaltimer()
         bar.arrive_and_wait()
-        while p < p_end:
+        # position table: piece p = (K block, row slice of all of A), the rank's own rows included
+        while positions & (p < p_end):
+            c = p // ppb
+            self._pull_row_block(ag, src, dst, c, t_vec, tpr)
+            bar.arrive_and_wait()
+            if tidx == 0:
+                cute.arch.inline_ptx(
+                    "red.async.release.gpu.global.add.u64 [{$r0}], {$r1};",
+                    read_only_args=[ag.pull_counters + cutlass.Int64(c) * 8, cutlass.Int64(1)],
+                )
+            p = p + p_stride
+        while (ag.pull_row_positions == 0) & (p < p_end):
             c = p // ppb
             q = p - c * ppb
             ri = q // slices
@@ -2161,6 +2196,96 @@ class GemmSm100(GemmTmaBase):
             p = p + p_stride
             peer_base = self._pull_peer_base(ag, p, ppb, slices)
 
+        if ag.pull_aux_rows > 0:
+            # auxiliary rows (whole rows, K block by K block); every CTA takes part, nothing waits on them
+            # inside the kernel: they are complete when the kernel is
+            a_slices = ag.pull_aux_rows // rows_per
+            a_end = nblk * a_slices
+            a_p = flat
+            a_stride = Int32(gdx * gdy * gdz)
+            while a_p < a_end:
+                a_c = a_p // a_slices
+                a_row = (a_p - a_c * a_slices) * rows_per + t_row
+                a_src = self._pull_position_src(ag, ag.pull_aux_positions, ag.pull_aux_peer_bases, a_row)
+                a_dst = ag.pull_aux_dst + cutlass.Int64(a_row) * row_bytes
+                self._pull_row_block(ag, a_src + ag.pull_aux_src_offset, a_dst, a_c, t_vec, tpr)
+                bar.arrive_and_wait()
+                a_p = a_p + a_stride
+        if (tidx == 0) & (ag.pull_self_count != 0):
+            self._pull_call_done(ag, epoch, Int32(gdx * gdy * gdz))
+
+    @cute.jit
+    def _pull_call_number(self, ag):
+        """This call's number: the epoch slot, or with pull_self_count the calls completed
+        (pull_counters[63]) + 1."""
+        epoch = Int32(0)
+        if ag.pull_self_count != 0:
+            done = cute.make_ptr(
+                Int32, ag.pull_counters + cutlass.Int64(63 * 8), cute.AddressSpace.gmem, assumed_align=8
+            )
+            epoch = cute.arch.load(done, Int32, sem="relaxed", scope="gpu") + 1
+        else:
+            epoch = cute.arch.load(ag.epoch.iterator.llvm_ptr, Int32, sem="relaxed", scope="gpu")
+        return epoch
+
+    @cute.jit
+    def _pull_call_done(self, ag, epoch, grid):
+        """pull_self_count: each CTA's sender (tidx 0) and watcher arrive once, after their last use of the
+        count; the last of the 2 x grid arrivals resets the arrival word and publishes the count."""
+        arr = cute.make_ptr(Int32, ag.pull_counters + cutlass.Int64(62 * 8), cute.AddressSpace.gmem, assumed_align=8)
+        old = cute.arch.atomic_add(arr, Int32(1))
+        if old + 1 == 2 * grid:
+            cute.arch.inline_ptx(
+                "st.global.u32 [{$r0}], {$r1};",
+                read_only_args=[ag.pull_counters + cutlass.Int64(62 * 8), Int32(0)],
+            )
+            cute.arch.inline_ptx(
+                "st.global.u32 [{$r0}], {$r1};",
+                read_only_args=[ag.pull_counters + cutlass.Int64(63 * 8), epoch],
+            )
+
+    @cute.jit
+    def _pull_row_block(self, ag, src, dst, c, t_vec, tpr):
+        """Copy K block c of one row from src to dst (row addresses): the 16-byte vectors
+        t_vec + u * tpr of the block."""
+        blk_vecs = ag.pull_row_vecs // ag.pull_num_k_blocks
+        vals = []
+        offs = []
+        for u in cutlass.range_constexpr(8):
+            ic = cutlass.min(u * tpr + t_vec, blk_vecs - 1)
+            off = cutlass.Int64(c * blk_vecs + ic) * 16
+            # the source rows are read-only during the kernel and the ready wait ordered them
+            vals.append(
+                cute.arch.inline_ptx(
+                    "{ .reg .b32 t0, t1, t2, t3; ld.relaxed.sys.global.v4.b32 {t0, t1, t2, t3}, [{$r0}]; "
+                    "mov.b32 {$w0}, t0; mov.b32 {$w1}, t1; mov.b32 {$w2}, t2; mov.b32 {$w3}, t3; }",
+                    write_only_types=[Int32, Int32, Int32, Int32],
+                    read_only_args=[src + off],
+                )
+            )
+            offs.append(off)
+        for u in cutlass.range_constexpr(8):
+            if u * tpr + t_vec < blk_vecs:
+                w = vals[u]
+                cute.arch.inline_ptx(
+                    "{ .reg .b32 t0, t1, t2, t3; mov.b32 t0, {$r1}; mov.b32 t1, {$r2}; mov.b32 t2, {$r3}; "
+                    "mov.b32 t3, {$r4}; st.global.v4.b32 [{$r0}], {t0, t1, t2, t3}; }",
+                    read_only_args=[dst + offs[u], w[0], w[1], w[2], w[3]],
+                )
+
+    @cute.jit
+    def _pull_position_src(self, ag, positions, bases, row):
+        """Source address of row `row` of a position table: row v % pull_peer_rows of the buffer
+        bases[v // pull_peer_rows], v = positions[row] (int64)."""
+        v = cute.arch.load(
+            cute.make_ptr(cutlass.Int64, positions + cutlass.Int64(row) * 8, cute.AddressSpace.gmem, assumed_align=8),
+            cutlass.Int64,
+        )
+        peer_rows = cutlass.Int64(ag.pull_peer_rows)
+        owner = v // peer_rows
+        b_ptr = cute.make_ptr(cutlass.Int64, bases + owner * 8, cute.AddressSpace.gmem, assumed_align=8)
+        return cute.arch.load(b_ptr, cutlass.Int64) + (v - owner * peer_rows) * cutlass.Int64(ag.pull_row_vecs) * 16
+
     @cute.jit
     def _pull_peer_base(self, ag, p, ppb, slices):
         """Base address of the peer A that piece p reads (p is clamped to the last piece)."""
@@ -2178,8 +2303,10 @@ class GemmSm100(GemmTmaBase):
     def ag_pull_watch(self, ag, ready_ptr):
         """AG pull mode, one lane of the epilogue-load warp: publish in shared memory how many K blocks of A
         have fully landed (every peer's pieces counted)."""
-        epoch = cute.arch.load(ag.epoch.iterator.llvm_ptr, Int32, sem="relaxed", scope="gpu")
+        epoch = self._pull_call_number(ag)
         target = epoch * (ag.pull_world - 1) * ag.pull_slices
+        if ag.pull_row_positions != 0:
+            target = epoch * ag.pull_slices
         for b in cutlass.range(ag.pull_num_k_blocks, unroll=1):
             # poll relaxed (an acquire load invalidates the SM's L1 every time), acquire once at the end;
             # reads the low 32 bits of the int64 counter, compared modulo 2**32
@@ -2189,6 +2316,9 @@ class GemmSm100(GemmTmaBase):
                 v = cute.arch.load(cnt, Int32, sem="relaxed", scope="gpu")
             v = cute.arch.load(cnt, Int32, sem="acquire", scope="gpu")
             cute.arch.store(ready_ptr, b + 1, sem="release", scope="cta", ss="cta")
+        if ag.pull_self_count != 0:
+            w_gx, w_gy, w_gz = cute.arch.grid_dim()
+            self._pull_call_done(ag, epoch, Int32(w_gx * w_gy * w_gz))
 
     @cute.jit
     def _make_gather_A_copy(

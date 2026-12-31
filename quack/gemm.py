@@ -383,6 +383,23 @@ class AllGatherArguments(NamedTuple):
     pull_num_k_blocks: int = 14  # K blocks the gather is split into (k tiles must divide evenly)
     pull_slices: int = 1  # row slices per peer per K block; one slice is one <= 16 KB piece
     pull_window: int = 2  # K blocks in flight
+    # Position table (pull_row_positions != 0): int64 per row of A; row r is row v % pull_peer_rows of the
+    # buffer at pull_peer_bases[v // pull_peer_rows], v = table[r]; A is local, the slices cover all of A.
+    pull_row_positions: int = 0
+    pull_peer_rows: int = 1  # rows of every source buffer that positions index
+    # Auxiliary pull after the pieces of A: pull_aux_rows whole rows into the dense rows at pull_aux_dst,
+    # row i from position pull_aux_positions[i] of the pull_aux_peer_bases buffers, pull_aux_src_offset bytes on.
+    pull_aux_positions: int = 0
+    pull_aux_peer_bases: int = 0
+    pull_aux_src_offset: int = 0
+    pull_aux_dst: int = 0
+    pull_aux_rows: int = 0
+    # First round: the CTAs of K block c issue their piece c * pull_stagger ns after the ready word,
+    # so K block 0 lands first (0: all at once).
+    pull_stagger: int = 0
+    # True: the kernel counts its own calls in pull_counters[62:64] (64 slots, num_k_blocks <= 62)
+    # and never reads epoch; nothing else may bump the count then.
+    pull_self_count: bool = False
 
 
 def _ag_mode(ag_args) -> Optional[str]:
@@ -397,17 +414,30 @@ def validate_ag_pull(A, D, ag_args, tile_M, tile_N, cluster_M, cluster_N):
     m_rows, k = A.shape[-2], A.shape[-1]
     world, nblk, slices = ag_args.pull_world, ag_args.pull_num_k_blocks, ag_args.pull_slices
     assert A.stride(-1) == 1 and A.dtype.itemsize == 2, "AG pull: A must be k-major 16-bit"
-    assert m_rows % world == 0 and (m_rows // world) % slices == 0, "AG pull: rows per rank / slices"
+    positions, aux_rows = bool(ag_args.pull_row_positions), ag_args.pull_aux_rows
+    shard_rows = m_rows if positions else m_rows // world
+    assert (positions or m_rows % world == 0) and shard_rows % slices == 0, "AG pull: rows per rank / slices"
     assert k % (64 * nblk) == 0, "AG pull: K must split into pull_num_k_blocks blocks of whole k tiles"
-    piece_vecs = (m_rows // world // slices) * (k * 2 // 16 // nblk)
+    piece_rows = shard_rows // slices
+    piece_vecs = piece_rows * (k * 2 // 16 // nblk)
     assert piece_vecs <= 8 * 128, f"AG pull: a piece is {piece_vecs * 16} B, more than the 16 KB preload"
+    assert not positions or A.stride(-2) == k, "AG pull: a position table needs dense rows of A"
+    assert not aux_rows or (
+        ag_args.pull_aux_positions and ag_args.pull_aux_peer_bases and ag_args.pull_aux_dst
+    ), "AG pull: an auxiliary pull needs positions, peer bases and a destination"
+    assert aux_rows % piece_rows == 0, "AG pull: auxiliary rows are whole pieces"
+    if positions or aux_rows:
+        # position pieces: 128 // piece_rows sender threads share a row (8 vectors each, by the preload bound)
+        assert 128 % piece_rows == 0, "AG pull: piece rows must divide the 128 sender threads"
+        assert ag_args.pull_peer_rows > 0, "AG pull: positions need pull_peer_rows"
+    assert not ag_args.pull_self_count or nblk <= 62, "AG pull: the self-kept call count uses pull_counters[62:64]"
     two_cta = cluster_M % 2 == 0 and tile_M in (128, 256)
     cta_rows = tile_M // 2 if two_cta else tile_M
     ctas_m = -(-(-(-m_rows // cta_rows)) // cluster_M) * cluster_M
     ctas_n = -(-(-(-D.shape[-1] // tile_N)) // cluster_N) * cluster_N
     cluster_size = cluster_M * cluster_N
     grid_ctas = min(ctas_m * ctas_n, get_max_active_clusters(cluster_size) * cluster_size)
-    pullers = (world - 1) * slices * ag_args.pull_window
+    pullers = (1 if positions else world - 1) * slices * ag_args.pull_window
     assert pullers <= grid_ctas, f"AG pull: {pullers} pulling CTAs but only {grid_ctas} CTAs in the grid"
 
 

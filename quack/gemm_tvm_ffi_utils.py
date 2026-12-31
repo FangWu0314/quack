@@ -268,11 +268,20 @@ def make_scheduler_args(
             pull_counters=cutlass.Int64(ag_args.pull_counters),
             pull_rank=Int32(ag_args.pull_rank),
             pull_world=Int32(ag_args.pull_world),
-            pull_shard_rows=Int32(ag_a.shape[-2] // ag_args.pull_world),
+            pull_shard_rows=Int32(ag_a.shape[-2] // (1 if ag_args.pull_row_positions else ag_args.pull_world)),
             pull_row_vecs=Int32(ag_a.shape[-1] * ag_a.element_size() // 16),
             pull_num_k_blocks=Int32(ag_args.pull_num_k_blocks),
             pull_slices=Int32(ag_args.pull_slices),
             pull_window=Int32(ag_args.pull_window),
+            pull_row_positions=cutlass.Int64(ag_args.pull_row_positions),
+            pull_peer_rows=Int32(ag_args.pull_peer_rows),
+            pull_aux_positions=cutlass.Int64(ag_args.pull_aux_positions),
+            pull_aux_peer_bases=cutlass.Int64(ag_args.pull_aux_peer_bases),
+            pull_aux_src_offset=cutlass.Int64(ag_args.pull_aux_src_offset),
+            pull_aux_dst=cutlass.Int64(ag_args.pull_aux_dst),
+            pull_aux_rows=Int32(ag_args.pull_aux_rows),
+            pull_stagger=Int32(ag_args.pull_stagger),
+            pull_self_count=Int32(int(ag_args.pull_self_count)),
         )
     return TileSchedulerOptions(
         max_active_clusters=Int32(max_active_clusters),
@@ -327,6 +336,15 @@ def make_fake_scheduler_args(has_semaphore, has_batch_idx_permute, l_sym, ag_mod
                         pull_num_k_blocks=Int32(1),
                         pull_slices=Int32(1),
                         pull_window=Int32(1),
+                        pull_row_positions=cutlass.Int64(0),
+                        pull_peer_rows=Int32(1),
+                        pull_aux_positions=cutlass.Int64(0),
+                        pull_aux_peer_bases=cutlass.Int64(0),
+                        pull_aux_src_offset=cutlass.Int64(0),
+                        pull_aux_dst=cutlass.Int64(0),
+                        pull_aux_rows=Int32(0),
+                        pull_stagger=Int32(0),
+                        pull_self_count=Int32(0),
                     )
                     if ag_mode == "pull"
                     else {}

@@ -214,6 +214,18 @@ class AgSchedulerArguments(NamedTuple):
     pull_num_k_blocks: Int32 = Int32(1)
     pull_slices: Int32 = Int32(1)  # row slices (pieces) per peer per K block
     pull_window: Int32 = Int32(2)  # K blocks in flight
+    # Position table (pull_row_positions != 0): int64 per row of A, v -> row v % pull_peer_rows of the buffer
+    # at pull_peer_bases[v // pull_peer_rows]; pull_shard_rows = rows of A then.
+    pull_row_positions: cutlass.Int64 = cutlass.Int64(0)
+    pull_peer_rows: Int32 = Int32(1)
+    # Auxiliary pull after the pieces of A: pull_aux_rows whole rows into pull_aux_dst, by position.
+    pull_aux_positions: cutlass.Int64 = cutlass.Int64(0)
+    pull_aux_peer_bases: cutlass.Int64 = cutlass.Int64(0)
+    pull_aux_src_offset: cutlass.Int64 = cutlass.Int64(0)  # bytes added to every auxiliary source row address
+    pull_aux_dst: cutlass.Int64 = cutlass.Int64(0)
+    pull_aux_rows: Int32 = Int32(0)
+    pull_stagger: Int32 = Int32(0)  # ns between the first pieces of consecutive K blocks (first round)
+    pull_self_count: Int32 = Int32(0)  # != 0: call count kept in pull_counters[62:64], epoch not read
 
 
 @mlir_namedtuple
@@ -245,6 +257,15 @@ class AgParams(NamedTuple):
     pull_num_k_blocks: Int32
     pull_slices: Int32
     pull_window: Int32
+    pull_row_positions: cutlass.Int64
+    pull_peer_rows: Int32
+    pull_aux_positions: cutlass.Int64
+    pull_aux_peer_bases: cutlass.Int64
+    pull_aux_src_offset: cutlass.Int64
+    pull_aux_dst: cutlass.Int64
+    pull_aux_rows: Int32
+    pull_stagger: Int32
+    pull_self_count: Int32
 
 
 # Grouping arguments together that should be passed to __call__
@@ -334,6 +355,15 @@ class TileScheduler:
                     pull_num_k_blocks=args.ag.pull_num_k_blocks,
                     pull_slices=args.ag.pull_slices,
                     pull_window=args.ag.pull_window,
+                    pull_row_positions=args.ag.pull_row_positions,
+                    pull_peer_rows=args.ag.pull_peer_rows,
+                    pull_aux_positions=args.ag.pull_aux_positions,
+                    pull_aux_peer_bases=args.ag.pull_aux_peer_bases,
+                    pull_aux_src_offset=args.ag.pull_aux_src_offset,
+                    pull_aux_dst=args.ag.pull_aux_dst,
+                    pull_aux_rows=args.ag.pull_aux_rows,
+                    pull_stagger=args.ag.pull_stagger,
+                    pull_self_count=args.ag.pull_self_count,
                 )
                 problem_shape_ncluster_mn_swz = (
                     ag_nclusters_m_per_shard,
