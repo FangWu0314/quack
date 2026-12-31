@@ -2101,9 +2101,8 @@ class GemmSm100(GemmTmaBase):
         nblk = ag.pull_num_k_blocks
         slices = ag.pull_slices
         row_vecs = ag.pull_row_vecs
-        rows_per = ag.pull_shard_rows // slices
+        rows_per = ag.pull_piece_rows
         blk_vecs = row_vecs // nblk
-        n = rows_per * blk_vecs  # 16-byte vectors per piece, <= 8 per thread (host-checked)
         positions = ag.pull_row_positions != 0
         ppb = (ag.pull_world - 1) * slices
         if positions:
@@ -2126,8 +2125,10 @@ class GemmSm100(GemmTmaBase):
         src = cutlass.Int64(0)
         dst = cutlass.Int64(0)
         row_bytes = cutlass.Int64(row_vecs) * 16
-        if positions:
-            row = (flat - (flat // ppb) * ppb) * rows_per + t_row
+        row = (flat - (flat // ppb) * ppb) * rows_per + t_row
+        # the last slice of A may be partial: its threads past the end of A copy nothing
+        live = row < ag.pull_shard_rows
+        if positions & live:
             src = self._pull_position_src(ag, ag.pull_row_positions, ag.pull_peer_bases, row)
             dst = ag.pull_local_a + cutlass.Int64(row) * row_bytes
         if tidx == 0:
@@ -2145,7 +2146,8 @@ class GemmSm100(GemmTmaBase):
         # position table: piece p = (K block, row slice of all of A), the rank's own rows included
         while positions & (p < p_end):
             c = p // ppb
-            self._pull_row_block(ag, src, dst, c, t_vec, tpr)
+            if live:
+                self._pull_row_block(ag, src, dst, c, t_vec, tpr)
             bar.arrive_and_wait()
             if tidx == 0:
                 cute.arch.inline_ptx(
@@ -2162,6 +2164,8 @@ class GemmSm100(GemmTmaBase):
             if ri >= ag.pull_rank:
                 src_rank = ri + 1
             off_base = cutlass.Int64((src_rank * ag.pull_shard_rows + j * rows_per) * row_vecs + c * blk_vecs) * 16
+            # 16 B vectors of this piece (last slice may be partial); <= 8 per thread, host-checked
+            n = cutlass.min(rows_per, ag.pull_shard_rows - j * rows_per) * blk_vecs
             vals = []
             offs = []
             for u in cutlass.range_constexpr(8):
@@ -2199,16 +2203,19 @@ class GemmSm100(GemmTmaBase):
         if ag.pull_aux_rows > 0:
             # auxiliary rows (whole rows, K block by K block); every CTA takes part, nothing waits on them
             # inside the kernel: they are complete when the kernel is
-            a_slices = ag.pull_aux_rows // rows_per
+            a_slices = (ag.pull_aux_rows + rows_per - 1) // rows_per
             a_end = nblk * a_slices
             a_p = flat
             a_stride = Int32(gdx * gdy * gdz)
             while a_p < a_end:
                 a_c = a_p // a_slices
                 a_row = (a_p - a_c * a_slices) * rows_per + t_row
-                a_src = self._pull_position_src(ag, ag.pull_aux_positions, ag.pull_aux_peer_bases, a_row)
-                a_dst = ag.pull_aux_dst + cutlass.Int64(a_row) * row_bytes
-                self._pull_row_block(ag, a_src + ag.pull_aux_src_offset, a_dst, a_c, t_vec, tpr)
+                if a_row < ag.pull_aux_rows:
+                    a_src = self._pull_position_src(
+                        ag, ag.pull_aux_positions, ag.pull_aux_peer_bases, a_row
+                    )
+                    a_dst = ag.pull_aux_dst + cutlass.Int64(a_row) * row_bytes
+                    self._pull_row_block(ag, a_src + ag.pull_aux_src_offset, a_dst, a_c, t_vec, tpr)
                 bar.arrive_and_wait()
                 a_p = a_p + a_stride
         if (tidx == 0) & (ag.pull_self_count != 0):

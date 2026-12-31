@@ -382,6 +382,7 @@ class AllGatherArguments(NamedTuple):
     pull_world: int = 1
     pull_num_k_blocks: int = 14  # K blocks the gather is split into (k tiles must divide evenly)
     pull_slices: int = 1  # row slices per peer per K block; one slice is one <= 16 KB piece
+    pull_piece_rows: int = 0  # rows per slice, the last one may be shorter (0: ceil(rows / slices))
     pull_window: int = 2  # K blocks in flight
     # Position table (pull_row_positions != 0): int64 per row of A; row r is row v % pull_peer_rows of the
     # buffer at pull_peer_bases[v // pull_peer_rows], v = table[r]; A is local, the slices cover all of A.
@@ -416,16 +417,18 @@ def validate_ag_pull(A, D, ag_args, tile_M, tile_N, cluster_M, cluster_N):
     assert A.stride(-1) == 1 and A.dtype.itemsize == 2, "AG pull: A must be k-major 16-bit"
     positions, aux_rows = bool(ag_args.pull_row_positions), ag_args.pull_aux_rows
     shard_rows = m_rows if positions else m_rows // world
-    assert (positions or m_rows % world == 0) and shard_rows % slices == 0, "AG pull: rows per rank / slices"
+    piece_rows = ag_args.pull_piece_rows or -(-shard_rows // slices)
+    assert positions or m_rows % world == 0, "AG pull: rows per rank"
+    # every slice holds piece_rows rows except the last, which holds 1..piece_rows
+    last_rows = shard_rows - (slices - 1) * piece_rows
+    assert 0 < last_rows <= piece_rows, "AG pull: slices x piece rows"
     assert k % (64 * nblk) == 0, "AG pull: K must split into pull_num_k_blocks blocks of whole k tiles"
-    piece_rows = shard_rows // slices
     piece_vecs = piece_rows * (k * 2 // 16 // nblk)
     assert piece_vecs <= 8 * 128, f"AG pull: a piece is {piece_vecs * 16} B, more than the 16 KB preload"
     assert not positions or A.stride(-2) == k, "AG pull: a position table needs dense rows of A"
     assert not aux_rows or (
         ag_args.pull_aux_positions and ag_args.pull_aux_peer_bases and ag_args.pull_aux_dst
     ), "AG pull: an auxiliary pull needs positions, peer bases and a destination"
-    assert aux_rows % piece_rows == 0, "AG pull: auxiliary rows are whole pieces"
     if positions or aux_rows:
         # position pieces: 128 // piece_rows sender threads share a row (8 vectors each, by the preload bound)
         assert 128 % piece_rows == 0, "AG pull: piece rows must divide the 128 sender threads"

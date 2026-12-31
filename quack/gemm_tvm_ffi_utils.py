@@ -261,6 +261,7 @@ def make_scheduler_args(
 ):
     pull = {}
     if ag_args is not None and ag_args.pull_peer_bases:
+        shard_rows = ag_a.shape[-2] // (1 if ag_args.pull_row_positions else ag_args.pull_world)
         pull = dict(
             pull_peer_bases=cutlass.Int64(ag_args.pull_peer_bases),
             pull_local_a=cutlass.Int64(ag_a.data_ptr()),
@@ -268,10 +269,11 @@ def make_scheduler_args(
             pull_counters=cutlass.Int64(ag_args.pull_counters),
             pull_rank=Int32(ag_args.pull_rank),
             pull_world=Int32(ag_args.pull_world),
-            pull_shard_rows=Int32(ag_a.shape[-2] // (1 if ag_args.pull_row_positions else ag_args.pull_world)),
+            pull_shard_rows=Int32(shard_rows),
             pull_row_vecs=Int32(ag_a.shape[-1] * ag_a.element_size() // 16),
             pull_num_k_blocks=Int32(ag_args.pull_num_k_blocks),
             pull_slices=Int32(ag_args.pull_slices),
+            pull_piece_rows=Int32(ag_args.pull_piece_rows or -(-shard_rows // ag_args.pull_slices)),
             pull_window=Int32(ag_args.pull_window),
             pull_row_positions=cutlass.Int64(ag_args.pull_row_positions),
             pull_peer_rows=Int32(ag_args.pull_peer_rows),
@@ -335,6 +337,7 @@ def make_fake_scheduler_args(has_semaphore, has_batch_idx_permute, l_sym, ag_mod
                         pull_row_vecs=Int32(1),
                         pull_num_k_blocks=Int32(1),
                         pull_slices=Int32(1),
+                        pull_piece_rows=Int32(1),
                         pull_window=Int32(1),
                         pull_row_positions=cutlass.Int64(0),
                         pull_peer_rows=Int32(1),

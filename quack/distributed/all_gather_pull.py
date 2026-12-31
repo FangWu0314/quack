@@ -45,12 +45,10 @@ class AllGatherPull:
         self.shard_m = m_total // self.world
         self.num_k_blocks = num_k_blocks
         self.window = window
-        # rows per piece: the largest divisor of shard_m whose piece fits PIECE_BYTES
+        # rows per piece: as many as fit PIECE_BYTES; a rank's last piece may be shorter
         block_row_bytes = k * dtype.itemsize // num_k_blocks
-        rows = min(self.shard_m, max(1, PIECE_BYTES // block_row_bytes))
-        while self.shard_m % rows:
-            rows -= 1
-        self.slices = self.shard_m // rows
+        self.piece_rows = min(self.shard_m, max(1, PIECE_BYTES // block_row_bytes))
+        self.slices = -(-self.shard_m // self.piece_rows)
         self.a = symm_mem.empty((m_total, k), dtype=dtype, device=self.device)
         self.a_handle = symm_mem.rendezvous(self.a, self.group.group_name)
         self.ready = symm_mem.empty(1, dtype=torch.int32, device=self.device)
@@ -88,5 +86,6 @@ class AllGatherPull:
             pull_world=self.world,
             pull_num_k_blocks=self.num_k_blocks,
             pull_slices=self.slices,
+            pull_piece_rows=self.piece_rows,
             pull_window=self.window,
         )

@@ -36,6 +36,8 @@ def _run_rank():
         (256, 4096, 7168, (256, 256, 2, 1), 14, 1, None),  # 2-CTA MMA
         (160, 6288, 7168, (128, 224, 1, 1), 14, 2, 1),  # rank 1 starts late: the ready wait must hold
         (2048, 2048, 7168, (256, 256, 2, 1), 56, 1, None),  # large M, narrow K blocks
+        (40, 6288, 7168, (128, 192, 2, 1), 14, 2, None),  # pieces of 16, 16 and 8 rows per rank
+        (5, 6288, 7168, (128, 192, 2, 1), 14, 4, 1),  # one partial piece per rank, rank 1 late
     ]
     for shard_m, n, k, (tm, tn, cm, cn), nblk, window, late in cases:
         torch.manual_seed(1234)  # same B on all ranks

@@ -213,6 +213,7 @@ class AgSchedulerArguments(NamedTuple):
     pull_row_vecs: Int32 = Int32(1)  # 16-byte vectors per row of A
     pull_num_k_blocks: Int32 = Int32(1)
     pull_slices: Int32 = Int32(1)  # row slices (pieces) per peer per K block
+    pull_piece_rows: Int32 = Int32(1)  # rows per slice; the last slice may be shorter
     pull_window: Int32 = Int32(2)  # K blocks in flight
     # Position table (pull_row_positions != 0): int64 per row of A, v -> row v % pull_peer_rows of the buffer
     # at pull_peer_bases[v // pull_peer_rows]; pull_shard_rows = rows of A then.
@@ -256,6 +257,7 @@ class AgParams(NamedTuple):
     pull_row_vecs: Int32
     pull_num_k_blocks: Int32
     pull_slices: Int32
+    pull_piece_rows: Int32
     pull_window: Int32
     pull_row_positions: cutlass.Int64
     pull_peer_rows: Int32
@@ -354,6 +356,7 @@ class TileScheduler:
                     pull_row_vecs=args.ag.pull_row_vecs,
                     pull_num_k_blocks=args.ag.pull_num_k_blocks,
                     pull_slices=args.ag.pull_slices,
+                    pull_piece_rows=args.ag.pull_piece_rows,
                     pull_window=args.ag.pull_window,
                     pull_row_positions=args.ag.pull_row_positions,
                     pull_peer_rows=args.ag.pull_peer_rows,
